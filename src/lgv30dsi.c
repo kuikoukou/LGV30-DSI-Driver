@@ -36,6 +36,13 @@
 #define IOCTL_LGV_SETBASE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_READBLK   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_SEND      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LGV_WRITEREG  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _LGV_WRITEREG {
+    ULONG Offset;
+    ULONG Value;
+    ULONG ReadBack;
+} LGV_WRITEREG;
 
 typedef struct _LGV_PROBE {
     ULONG Version;
@@ -334,6 +341,28 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT devObj, PIRP irp)
         if (inLen >= sizeof(LGV_SEND) && outLen >= sizeof(LGV_SEND)) {
             status = DoSend((LGV_SEND *)buffer);
             if (NT_SUCCESS(status)) irp->IoStatus.Information = sizeof(LGV_SEND);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_LGV_WRITEREG:
+        if (inLen >= 8 && outLen >= sizeof(LGV_WRITEREG)) {
+            LGV_WRITEREG *wr = (LGV_WRITEREG *)buffer;
+            volatile ULONG *reg;
+            if (g_Base == NULL) {
+                status = STATUS_INVALID_DEVICE_STATE;
+            } else if (wr->Offset >= (ULONG)g_Window || (wr->Offset & 3)) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                reg = (volatile ULONG *)((PUCHAR)g_Base + wr->Offset);
+                *reg = wr->Value;
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(20);
+                wr->ReadBack = *reg;
+                irp->IoStatus.Information = sizeof(LGV_WRITEREG);
+                status = STATUS_SUCCESS;
+            }
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
