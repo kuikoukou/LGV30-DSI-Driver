@@ -43,9 +43,9 @@ if (-not $ntddk) {
 }
 $kmInc = $ntddk.DirectoryName
 Say "km include = $kmInc"
-$sdkRoot = Split-Path (Split-Path $kmInc -Parent) -Parent
-Say "sdk root   = $sdkRoot"
-Get-ChildItem $sdkRoot -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host ("   inc: " + $_) }
+$verDir = Split-Path $kmInc -Parent
+Say "version dir = $verDir"
+Get-ChildItem $verDir -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host ("   inc: " + $_) }
 
 $ntos = Get-ChildItem $wdkDir -Recurse -Filter "ntoskrnl.lib" -ErrorAction SilentlyContinue |
         Where-Object { $_.DirectoryName -like "*\km\arm64" } | Select-Object -First 1
@@ -78,9 +78,19 @@ $objDir = Join-Path $root "obj"
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
 $incArgs = @("/I$kmInc")
-foreach ($sub in @("shared", "ucrt")) {
-    $p = Join-Path $sdkRoot $sub
+foreach ($sub in @("shared", "ucrt", "crt")) {
+    $p = Join-Path $verDir $sub
     if (Test-Path $p) { $incArgs += "/I$p" }
+}
+# 兜底：若 shared/ucrt 不在同层，递归找 excpt.h 所在目录
+if (-not (Test-Path (Join-Path $verDir "ucrt"))) {
+    $exc = Get-ChildItem $wdkDir -Recurse -Filter "excpt.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($exc) {
+        Say "fallback excpt.h dir = $($exc.DirectoryName)"
+        $incArgs += "/I$($exc.DirectoryName)"
+        $sh = Get-ChildItem $wdkDir -Recurse -Filter "specstrings.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($sh) { $incArgs += "/I$($sh.DirectoryName)" }
+    }
 }
 Say "include args: $($incArgs -join ' ')"
 
