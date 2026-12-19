@@ -38,7 +38,7 @@
 #define IOCTL_LGV_SEND      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_WRITEREG  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_VER       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define LGV_DRV_VERSION     0x00040000UL
+#define LGV_DRV_VERSION     0x00050000UL
 
 typedef struct _LGV_WRITEREG {
     ULONG Offset;
@@ -258,12 +258,8 @@ static NTSTATUS DoSend(LGV_SEND *io)
         return STATUS_UNSUCCESSFUL;
     }
 
-    if (!WaitIdle(100000, &stBefore, &waited)) {
-        io->StatusBefore = stBefore;
-        io->IdleWaitedUs = waited;
-        MmFreeContiguousMemory(buf);
-        return STATUS_DEVICE_BUSY;
-    }
+    /* 该 DSI 的 STATUS0 某些位长期为 1，idle 等待失败也继续尝试发送 */
+    (void)WaitIdle(100000, &stBefore, &waited);
     io->StatusBefore = stBefore;
     io->IdleWaitedUs = waited;
 
