@@ -37,6 +37,8 @@
 #define IOCTL_LGV_READBLK   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_SEND      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LGV_WRITEREG  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LGV_VER       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define LGV_DRV_VERSION     0x00040000UL
 
 typedef struct _LGV_WRITEREG {
     ULONG Offset;
@@ -227,11 +229,12 @@ static NTSTATUS DoSend(LGV_SEND *io)
     io->Level = level;
 
     low.QuadPart   = 0;
-    high.QuadPart  = 0xFFFFFFFFLL;
+    high.QuadPart  = 0x7FFFF;   /* DSI DMA_BASE 只有 19 位，必须落在低 512KB */
     bound.QuadPart = 0;
 
     buf = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(256, low, high, bound, MmNonCached);
     if (buf == NULL) {
+        io->StatusBefore = 0xDEAD0001;   /* 低端内存分配失败 */
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -249,12 +252,13 @@ static NTSTATUS DoSend(LGV_SEND *io)
     io->Phys = (ULONG)pa.LowPart;
     io->Length = len;
 
-    if (pa.HighPart != 0) {
+    if (pa.HighPart != 0 || pa.LowPart > 0x7FFFF) {
         MmFreeContiguousMemory(buf);
+        io->StatusBefore = 0xDEAD0002;
         return STATUS_UNSUCCESSFUL;
     }
 
-    if (!WaitIdle(200000, &stBefore, &waited)) {
+    if (!WaitIdle(100000, &stBefore, &waited)) {
         io->StatusBefore = stBefore;
         io->IdleWaitedUs = waited;
         MmFreeContiguousMemory(buf);
@@ -263,12 +267,18 @@ static NTSTATUS DoSend(LGV_SEND *io)
     io->StatusBefore = stBefore;
     io->IdleWaitedUs = waited;
 
+    /* 与 Linux msm_dsi_host_cmd_tx 一致：先配置 CMD_DMA_CTRL */
+    {
+        ULONG ctl = RegRead(R_DSI_CMD_DMA_CTRL);
+        RegWrite(R_DSI_CMD_DMA_CTRL, ctl | 0x10000000UL | 0x04000000UL);
+    }
+
     RegWrite(R_DSI_DMA_BASE, (ULONG)pa.LowPart);
     RegWrite(R_DSI_DMA_LEN, len);
     KeMemoryBarrier();
     RegWrite(R_DSI_TRIG_DMA, 1);
 
-    (void)WaitIdle(200000, &stAfter, NULL);
+    (void)WaitIdle(100000, &stAfter, NULL);
     io->StatusAfter = stAfter;
 
     KeStallExecutionProcessor(2000);
@@ -363,6 +373,16 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT devObj, PIRP irp)
                 irp->IoStatus.Information = sizeof(LGV_WRITEREG);
                 status = STATUS_SUCCESS;
             }
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_LGV_VER:
+        if (outLen >= 4) {
+            *(ULONG *)buffer = LGV_DRV_VERSION;
+            irp->IoStatus.Information = 4;
+            status = STATUS_SUCCESS;
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
