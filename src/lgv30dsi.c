@@ -1,21 +1,19 @@
 /*
- * lgv30dsi.sys -- LG V30 (joan / MSM8998) DSI backlight helper, stage 1 probe
+ * lgv30dsi.sys -- LG V30 (joan / MSM8998) DSI backlight helper
  *
- * Legacy WDM driver (no KMDF, no INF).
- * Step 1: read-only access to the DSI0 controller registers so we can verify
- *         the base address and that the controller is alive.
- * Step 2 (IOCTL_SEND, gated by magic value): push a DCS 0x51 long-write
- *         packet through the DSI CMD DMA path.
+ * v2: configurable MMIO base + block read, so we can fingerprint the MDSS
+ *     region (MDSS top / MDP / DSI0 / DSI1) before touching anything.
  *
- * Register map / packet layout taken from the LineageOS msm8998 kernel
- * (drivers/gpu/drm/msm/dsi): dsi.xml.h + dsi_host.c (dsi_cmd_dma_add,
- * msm_dsi_host_cmd_xfer_commit).
+ * Register map and DMA packet layout come from the LineageOS msm8998 kernel:
+ *   drivers/gpu/drm/msm/dsi/dsi.xml.h
+ *   drivers/gpu/drm/msm/dsi/dsi_host.c  (dsi_cmd_dma_add, cmd_xfer_commit)
  */
 
 #include <ntddk.h>
 
-#define DSI_PHYS_BASE       0x0C994000UL   /* MDSS 0x0C900000 + DSI0 offset 0x94000 */
-#define DSI_MAP_SIZE        0x1000
+#define DSI_DEFAULT_PHYS    0x0C994000UL
+#define MMIO_WINDOW         0x1000
+#define MMIO_MAX_WINDOW     0x10000
 
 #define R_DSI_CTRL          0x000
 #define R_DSI_STATUS0       0x004
@@ -27,16 +25,17 @@
 #define R_DSI_CLK_CTRL      0x118
 #define R_DSI_VERSION       0x1F0
 
-#define DSI_STATUS_BUSY     0x00000007UL   /* engine | dma | mdp */
+#define DSI_STATUS_BUSY     0x00000007UL
 
 #define LGV_DEVICE_NAME     L"\\Device\\Lgv30Dsi"
 #define LGV_SYMLINK_NAME    L"\\DosDevices\\Lgv30Dsi"
 
-#define LGV_MAGIC_SEND      0x4231314BUL   /* 'K11B' */
+#define LGV_MAGIC_SEND      0x4231314BUL
 
 #define IOCTL_LGV_PROBE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_LGV_READREG   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_LGV_SEND      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LGV_SETBASE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LGV_READBLK   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LGV_SEND      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct _LGV_PROBE {
     ULONG Version;
@@ -51,15 +50,23 @@ typedef struct _LGV_PROBE {
     ULONG PhysBase;
 } LGV_PROBE;
 
-typedef struct _LGV_READREG {
+typedef struct _LGV_SETBASE {
+    ULONG PhysBase;
+    ULONG WindowSize;
+    ULONG Applied;
+    ULONG Mapped;
+} LGV_SETBASE;
+
+typedef struct _LGV_READBLK {
     ULONG Offset;
-    ULONG Value;
-} LGV_READREG;
+    ULONG Count;        /* number of 32-bit words, max 1024 */
+    ULONG Data[1];      /* out */
+} LGV_READBLK;
 
 typedef struct _LGV_SEND {
     ULONG Magic;
-    ULONG Brightness;     /* 0..100 in, clamped */
-    ULONG Level;          /* 0..1023 out */
+    ULONG Brightness;
+    ULONG Level;
     ULONG Phys;
     ULONG Length;
     ULONG StatusBefore;
@@ -68,7 +75,8 @@ typedef struct _LGV_SEND {
 } LGV_SEND;
 
 static PVOID   g_Base = NULL;
-static BOOLEAN g_Mapped = FALSE;
+static ULONG   g_PhysBase = DSI_DEFAULT_PHYS;
+static ULONG   g_Window = MMIO_WINDOW;
 static PDEVICE_OBJECT g_DeviceObject = NULL;
 
 static ULONG RegRead(ULONG off)
@@ -81,20 +89,31 @@ static void RegWrite(ULONG off, ULONG val)
     WRITE_REGISTER_ULONG((PULONG)((PUCHAR)g_Base + off), val);
 }
 
-static NTSTATUS EnsureMapped(void)
+static VOID UnmapWindow(VOID)
+{
+    if (g_Base != NULL) {
+        MmUnmapIoSpace(g_Base, g_Window);
+        g_Base = NULL;
+    }
+}
+
+static NTSTATUS MapWindow(ULONG physBase)
 {
     PHYSICAL_ADDRESS pa;
 
-    if (g_Mapped) {
-        return STATUS_SUCCESS;
+    if (physBase == 0 || (physBase & 0xFFF) != 0) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    pa.QuadPart = (LONGLONG)DSI_PHYS_BASE;
-    g_Base = MmMapIoSpaceEx(pa, DSI_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    UnmapWindow();
+
+    g_PhysBase = physBase;
+    g_Window = MMIO_WINDOW;
+    pa.QuadPart = (LONGLONG)physBase;
+    g_Base = MmMapIoSpaceEx(pa, g_Window, PAGE_READWRITE | PAGE_NOCACHE);
     if (g_Base == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    g_Mapped = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -119,12 +138,52 @@ static BOOLEAN WaitIdle(ULONG timeoutUs, PULONG lastStatus, PULONG waitedUs)
     return ((st & DSI_STATUS_BUSY) == 0);
 }
 
+static NTSTATUS DoSetBase(LGV_SETBASE *io)
+{
+    NTSTATUS st;
+
+    if (io->PhysBase == 0) {
+        UnmapWindow();
+        io->Applied = 0;
+        io->Mapped = 0;
+        return STATUS_SUCCESS;
+    }
+
+    st = MapWindow(io->PhysBase);
+    io->Applied = g_PhysBase;
+    io->Mapped = (g_Base != NULL) ? 1 : 0;
+    io->WindowSize = g_Window;
+    return st;
+}
+
+static NTSTATUS DoReadBlk(LGV_READBLK *io, ULONG outLen)
+{
+    ULONG i;
+    ULONG need;
+
+    if (g_Base == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (io->Count == 0 || io->Count > 1024) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    need = 8 + io->Count * 4;
+    if (outLen < need) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (io->Offset + io->Count * 4 > g_Window) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < io->Count; i++) {
+        io->Data[i] = RegRead(io->Offset + i * 4);
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DoProbe(LGV_PROBE *out)
 {
-    NTSTATUS st = EnsureMapped();
-
-    if (!NT_SUCCESS(st)) {
-        return st;
+    if (g_Base == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
 
     RtlZeroMemory(out, sizeof(*out));
@@ -137,7 +196,7 @@ static NTSTATUS DoProbe(LGV_PROBE *out)
     out->DmaLen      = RegRead(R_DSI_DMA_LEN);
     out->TrigDma     = RegRead(R_DSI_TRIG_DMA);
     out->ClkCtrl     = RegRead(R_DSI_CLK_CTRL);
-    out->PhysBase    = DSI_PHYS_BASE;
+    out->PhysBase    = g_PhysBase;
     return STATUS_SUCCESS;
 }
 
@@ -148,15 +207,12 @@ static NTSTATUS DoSend(LGV_SEND *io)
     ULONG level;
     ULONG len = 8;
     ULONG stBefore = 0, stAfter = 0, waited = 0;
-    BOOLEAN idle;
-    NTSTATUS status = STATUS_SUCCESS;
 
     if (io->Magic != LGV_MAGIC_SEND) {
         return STATUS_INVALID_PARAMETER;
     }
-    status = EnsureMapped();
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (g_Base == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
 
     if (io->Brightness > 100) io->Brightness = 100;
@@ -164,7 +220,7 @@ static NTSTATUS DoSend(LGV_SEND *io)
     io->Level = level;
 
     low.QuadPart   = 0;
-    high.QuadPart  = 0xFFFFFFFFLL;   /* DSI_DMA_BASE is 32-bit */
+    high.QuadPart  = 0xFFFFFFFFLL;
     bound.QuadPart = 0;
 
     buf = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(256, low, high, bound, MmNonCached);
@@ -172,15 +228,14 @@ static NTSTATUS DoSend(LGV_SEND *io)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* MSM command format: DT, WC low, WC high, flags(last|long), payload... */
-    buf[0] = 0x39;                       /* DCS long write */
-    buf[1] = 0x02;                       /* word count = 2 */
+    buf[0] = 0x39;
+    buf[1] = 0x02;
     buf[2] = 0x00;
-    buf[3] = 0xC0;                       /* last packet | long packet */
-    buf[4] = 0x51;                       /* DCS set display brightness */
+    buf[3] = 0xC0;
+    buf[4] = 0x51;
     buf[5] = (UCHAR)(level & 0xFF);
     buf[6] = (UCHAR)((level >> 8) & 0x03);
-    buf[7] = 0xFF;                       /* pad */
+    buf[7] = 0xFF;
     KeMemoryBarrier();
 
     pa = MmGetPhysicalAddress(buf);
@@ -192,13 +247,14 @@ static NTSTATUS DoSend(LGV_SEND *io)
         return STATUS_UNSUCCESSFUL;
     }
 
-    idle = WaitIdle(200000, &stBefore, &waited);
-    io->StatusBefore = stBefore;
-    io->IdleWaitedUs = waited;
-    if (!idle) {
+    if (!WaitIdle(200000, &stBefore, &waited)) {
+        io->StatusBefore = stBefore;
+        io->IdleWaitedUs = waited;
         MmFreeContiguousMemory(buf);
         return STATUS_DEVICE_BUSY;
     }
+    io->StatusBefore = stBefore;
+    io->IdleWaitedUs = waited;
 
     RegWrite(R_DSI_DMA_BASE, (ULONG)pa.LowPart);
     RegWrite(R_DSI_DMA_LEN, len);
@@ -208,7 +264,7 @@ static NTSTATUS DoSend(LGV_SEND *io)
     (void)WaitIdle(200000, &stAfter, NULL);
     io->StatusAfter = stAfter;
 
-    KeStallExecutionProcessor(2000);      /* let the DMA drain before freeing */
+    KeStallExecutionProcessor(2000);
     MmFreeContiguousMemory(buf);
     return STATUS_SUCCESS;
 }
@@ -226,41 +282,48 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT devObj, PIRP irp)
 {
     PIO_STACK_LOCATION stack;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG code;
-    ULONG inLen;
-    ULONG outLen;
+    ULONG code, inLen, outLen;
     PVOID buffer;
 
     UNREFERENCED_PARAMETER(devObj);
 
-    stack   = IoGetCurrentIrpStackLocation(irp);
-    code    = stack->Parameters.DeviceIoControl.IoControlCode;
-    inLen   = stack->Parameters.DeviceIoControl.InputBufferLength;
-    outLen  = stack->Parameters.DeviceIoControl.OutputBufferLength;
-    buffer  = irp->AssociatedIrp.SystemBuffer;
+    stack  = IoGetCurrentIrpStackLocation(irp);
+    code   = stack->Parameters.DeviceIoControl.IoControlCode;
+    inLen  = stack->Parameters.DeviceIoControl.InputBufferLength;
+    outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    buffer = irp->AssociatedIrp.SystemBuffer;
     irp->IoStatus.Information = 0;
+
+    if (buffer == NULL) {
+        irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_PARAMETER;
+    }
 
     switch (code) {
     case IOCTL_LGV_PROBE:
-        if (buffer != NULL && outLen >= sizeof(LGV_PROBE)) {
+        if (outLen >= sizeof(LGV_PROBE)) {
             status = DoProbe((LGV_PROBE *)buffer);
-            if (NT_SUCCESS(status)) {
-                irp->IoStatus.Information = sizeof(LGV_PROBE);
-            }
+            if (NT_SUCCESS(status)) irp->IoStatus.Information = sizeof(LGV_PROBE);
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
         break;
 
-    case IOCTL_LGV_READREG:
-        if (buffer != NULL && inLen >= sizeof(LGV_READREG) && outLen >= sizeof(LGV_READREG)) {
-            LGV_READREG *rr = (LGV_READREG *)buffer;
-            status = EnsureMapped();
-            if (NT_SUCCESS(status) && rr->Offset <= (DSI_MAP_SIZE - 4)) {
-                rr->Value = RegRead(rr->Offset);
-                irp->IoStatus.Information = sizeof(LGV_READREG);
-            } else if (NT_SUCCESS(status)) {
-                status = STATUS_INVALID_PARAMETER;
+    case IOCTL_LGV_SETBASE:
+        if (inLen >= sizeof(LGV_SETBASE) && outLen >= sizeof(LGV_SETBASE)) {
+            status = DoSetBase((LGV_SETBASE *)buffer);
+            if (NT_SUCCESS(status)) irp->IoStatus.Information = sizeof(LGV_SETBASE);
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_LGV_READBLK:
+        if (inLen >= 8 && outLen >= 12) {
+            status = DoReadBlk((LGV_READBLK *)buffer, outLen);
+            if (NT_SUCCESS(status)) {
+                irp->IoStatus.Information = 8 + ((LGV_READBLK *)buffer)->Count * 4;
             }
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
@@ -268,11 +331,9 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT devObj, PIRP irp)
         break;
 
     case IOCTL_LGV_SEND:
-        if (buffer != NULL && inLen >= sizeof(LGV_SEND) && outLen >= sizeof(LGV_SEND)) {
+        if (inLen >= sizeof(LGV_SEND) && outLen >= sizeof(LGV_SEND)) {
             status = DoSend((LGV_SEND *)buffer);
-            if (NT_SUCCESS(status)) {
-                irp->IoStatus.Information = sizeof(LGV_SEND);
-            }
+            if (NT_SUCCESS(status)) irp->IoStatus.Information = sizeof(LGV_SEND);
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
         }
@@ -293,11 +354,7 @@ static VOID DriverUnload(PDRIVER_OBJECT drvObj)
 
     UNREFERENCED_PARAMETER(drvObj);
 
-    if (g_Mapped && g_Base) {
-        MmUnmapIoSpace(g_Base, DSI_MAP_SIZE);
-        g_Base = NULL;
-        g_Mapped = FALSE;
-    }
+    UnmapWindow();
 
     RtlInitUnicodeString(&symlink, LGV_SYMLINK_NAME);
     IoDeleteSymbolicLink(&symlink);
